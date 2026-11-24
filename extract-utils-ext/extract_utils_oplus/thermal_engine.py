@@ -30,6 +30,7 @@ THERMAL_CONTROL_CONFIG = (
 HORAE_CONFIG_DIR = 'etc/horae'
 HORAE_CONFIG = f'system_ext/{HORAE_CONFIG_DIR}/horae.conf'
 HORAE_TARGET_CONFIG = 'odm/etc/horae/horae_target.conf'
+SYSTEMUI_PACKAGE = 'com.android.systemui'
 
 HORAE_KEY = '00010aae69ca90b74e9ffa45e316d752'
 THERMAL_CONTROL_KEY = hashlib.sha256(b'thermal').hexdigest()[:16].encode()
@@ -55,12 +56,16 @@ class ControlConfig(NamedTuple):
     # tempGear -> charger cool down level
     charge_levels: dict[int, int]
     clusters: int
+    # Higher CPU limits stock allows for touch and launch boosts
+    cpu_boost_levels: dict[int, list[int]]
 
 
 class Level(NamedTuple):
     temp: int
     clr: int
     limits: list[int]
+    # CPU limits for when the user is not interacting, if stricter than limits
+    idle: list[int] | None = None
 
 
 def get_member(value: Any, *keys: str) -> Any:
@@ -190,12 +195,50 @@ def decrypt_control_config(data: bytes) -> bytes:
     )
 
 
+def find_package_policy(root: ET.Element, package: str) -> ET.Element | None:
+    # Specific policies are named after the packages they apply to.
+    for policy in root.iterfind('thermalPolicyConfigItem/specific/*'):
+        if package in policy.tag.split('-'):
+            return policy
+
+    return None
+
+
+def apply_package_policy(
+    gears: dict[int, tuple[int, int]], policy: ET.Element
+) -> None:
+    overrides = {
+        parse_int(gear.get('tempGear')): gear
+        for gear in policy.iterfind('gear_config')
+    }
+    cpu_gears = [t for t, gear in overrides.items() if gear.get('cpu')]
+    if not cpu_gears:
+        return
+
+    last_cpu_gear = max(cpu_gears)
+    cpu_level = -1
+    for temp_gear in sorted(gears):
+        if temp_gear > last_cpu_gear:
+            break
+
+        cpu, gpu = gears[temp_gear]
+        gear = overrides.get(temp_gear)
+        if gear is None:
+            cpu = cpu_level
+        else:
+            if gear.get('cpu'):
+                cpu = cpu_level = parse_int(gear.get('cpu'))
+            gpu = parse_int(gear.get('gpu'), gpu)
+
+        gears[temp_gear] = (cpu, gpu)
+
+
 def read_control_config(control_config_path: str) -> ControlConfig:
     root = ET.parse(control_config_path).getroot()
     if root.tag != 'sys_thermal_control_list':
         raise ValueError(f'Failed to parse {control_config_path}')
 
-    config = ControlConfig({}, {}, {}, {}, 0)
+    config = ControlConfig({}, {}, {}, {}, 0, {})
     clusters = 0
 
     for feature in root.iterfind('feature'):
@@ -210,6 +253,12 @@ def read_control_config(control_config_path: str) -> ControlConfig:
                     ]
                     clusters = max(clusters, len(freqs))
                     config.cpu_levels[index] = freqs
+                    boost = [
+                        parse_int(freq)
+                        for freq in (level.get('boostCeiling') or '').split(',')
+                    ]
+                    if len(boost) == len(freqs):
+                        config.cpu_boost_levels[index] = boost
                 elif c.get('name') == 'thermal_gpulevel':
                     config.gpu_levels[index] = parse_int(
                         level.get('maxGpuFreq')
@@ -235,12 +284,29 @@ def read_control_config(control_config_path: str) -> ControlConfig:
             f'No global or default thermal policy in {control_config_path}'
         )
 
+    # thermal-engine can't follow the foreground app like Horae does, so
+    # limit everything like stock limits SystemUI.
+    systemui_policy = find_package_policy(root, SYSTEMUI_PACKAGE)
+    if systemui_policy is not None:
+        apply_package_policy(config.gears, systemui_policy)
+
     return config._replace(clusters=clusters)
 
 
-def build_levels(control: ControlConfig, model: StatusModel) -> list[Level]:
+def build_levels(
+    control: ControlConfig,
+    model: StatusModel,
+    boost_ceiling_below: int | None = None,
+) -> list[Level]:
+    """
+    With boost_ceiling_below, CPU limits are the stock boost ceilings, the
+    limits stock allows during touch and launch boosts. Levels from
+    boost_ceiling_below (C) up also carry the stock limits as idle limits, for
+    the power HAL to apply while the user is not interacting.
+    """
     levels: list[Level] = []
     cpu_limits = [NO_LIMIT] * control.clusters
+    cpu_idle = [NO_LIMIT] * control.clusters
     gpu_limit = NO_LIMIT
 
     for up, down, status in zip(model.up, model.down, model.status):
@@ -249,22 +315,42 @@ def build_levels(control: ControlConfig, model: StatusModel) -> list[Level]:
 
         cpu_level, gpu_level = control.gears[status]
 
-        for c, freq in enumerate(control.cpu_levels.get(cpu_level, [])):
+        freqs = control.cpu_levels.get(cpu_level, [])
+        boost = control.cpu_boost_levels.get(cpu_level, freqs)
+        if boost_ceiling_below is None:
+            boost = freqs
+
+        for c, (freq, ceiling) in enumerate(zip(freqs, boost)):
             if freq >= 0:
-                cpu_limits[c] = freq
+                cpu_idle[c] = freq
+                cpu_limits[c] = max(ceiling, freq)
 
         if control.gpu_levels.get(gpu_level, -1) >= 0:
             gpu_limit = control.gpu_levels[gpu_level]
 
         limits = cpu_limits + [gpu_limit]
+        idle = None
+        if (
+            boost_ceiling_below is not None
+            and up >= boost_ceiling_below
+            and cpu_idle != cpu_limits
+        ):
+            idle = list(cpu_idle)
+            # The power HAL finds the idle limits from the CPU limits in
+            # effect, so a hotter level with the same CPU limits as a cooler
+            # one keeps that level's idle limits.
+            for level in levels:
+                if level.limits[: control.clusters] == cpu_limits:
+                    idle = level.idle
+                    break
 
         if levels:
-            redundant = levels[-1].limits == limits
+            redundant = levels[-1].limits == limits and levels[-1].idle == idle
         else:
             redundant = all(limit == NO_LIMIT for limit in limits)
 
         if not redundant:
-            levels.append(Level(up * 1000, down * 1000, limits))
+            levels.append(Level(up * 1000, down * 1000, limits, idle))
 
     return levels
 
@@ -333,6 +419,7 @@ def generate_thermal_engine_config(
     horae_config_path: str,
     horae_target_config_path: str,
     project_name: str | None = None,
+    boost_ceiling_below: int | None = None,
 ) -> str:
     control, sensors, model = read_thermal_inputs(
         control_config_path,
@@ -341,7 +428,7 @@ def generate_thermal_engine_config(
         project_name,
     )
 
-    levels = build_levels(control, model)
+    levels = build_levels(control, model, boost_ceiling_below)
     if not levels:
         raise ValueError(f'No thermal levels in {control_config_path}')
 
@@ -349,6 +436,21 @@ def generate_thermal_engine_config(
     actions = '+'.join(devices)
 
     config = ''
+    if any(level.idle for level in levels):
+        # Read by the power HAL: while the user is not interacting it applies
+        # the idle CPU limits of the CPU limits thermal-engine has in effect.
+        config += '# Interactive CPU limits: <limits> <idle limits>\n'
+        for level in levels:
+            if level.idle:
+                config += format_values(
+                    '# idle_limits',
+                    [
+                        '+'.join(map(str, level.limits[: control.clusters])),
+                        '+'.join(map(str, level.idle)),
+                    ],
+                )
+                config += '\n'
+        config += '\n'
     for sensor in sensors:
         # Shell zones have no trip notifications. Keep a virtual sensor active
         # so its timed wait polls the underlying temperature. A descending gate
@@ -434,6 +536,7 @@ def add_generated_thermal_engine_config(
     module: ExtractUtilsModule,
     project_name: str | None = None,
     horae_target_config: str = HORAE_TARGET_CONFIG,
+    boost_ceiling_below: int | None = None,
 ) -> GeneratedProprietaryFile:
     """
     Generate /vendor/etc/thermal-engine.conf out of the stock
@@ -447,7 +550,8 @@ def add_generated_thermal_engine_config(
     is decrypted by a blob fixup too. horae_target_config is the extracted
     destination path of the target Horae config and has to be extracted by
     the module beforehand. project_name selects its entry, the first one
-    with shell sensors is used if it's missing.
+    with shell sensors is used if it's missing. The gears of the stock
+    SystemUI policy take precedence over the global ones.
     """
 
     def fix_file_list(file_list: FileList):
@@ -500,6 +604,7 @@ def add_generated_thermal_engine_config(
             find_extracted_file(module, HORAE_CONFIG),
             find_extracted_file(module, horae_target_config),
             project_name,
+            boost_ceiling_below,
         ).strip()
 
         with open(file_path, 'w', encoding='utf-8') as f:
