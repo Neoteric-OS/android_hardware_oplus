@@ -9,7 +9,9 @@ android_app {
 
     libs: ["SystemUIPluginLib"],
     static_libs: [
-        "co.aospa.resources",
+        "SettingsLibCollapsingToolbarBaseActivity",
+        "SettingsLibPreference",
+        "SettingsLibSettingsTheme",
     ],
 
     optimize: {
