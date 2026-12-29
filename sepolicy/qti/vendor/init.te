@@ -1,1 +1,8 @@
 allow init vendor_reserve_partition:{ blk_file lnk_file } relabelto;
+
+# OverlayFS
+allow init { vendor_configs_file vendor_file vendor_hal_file }:dir mounton;
+
+# Display panel sysfs
+allow init vendor_sysfs_graphics:dir search;
+allow init vendor_sysfs_graphics:file w_file_perms;
